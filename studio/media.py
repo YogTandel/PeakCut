@@ -162,6 +162,25 @@ def info(url: str) -> dict:
             "thumbnail": i.get("thumbnail") or "", "kind": i.get("_type") or "video"}
 
 
+def _spoken_caption(info: dict):
+    """The subtitle track in the language a video was spoken in: a track a person wrote first (punctuation, names
+    and numbers right), then YouTube's automatic captions. Never YouTube's translation into another language.
+    Returns (key, track) or None."""
+    lang = str(info.get("language") or "").strip().lower()
+    base = lang.split("-")[0] if lang else ""
+    candidates = [f"{lang}-orig", lang, f"{base}-orig", base]
+    for manual, group in ((True, info.get("subtitles") or {}), (False, info.get("automatic_captions") or {})):
+        key = next((c for c in candidates if c and c in group), None)
+        if not key and not manual:          # a person's track is never "-orig"; YouTube's translated ones are
+            key = next((k for k in group if k.endswith("-orig")), None)
+        if not key:
+            continue
+        track = next((f for f in group.get(key) or [] if f.get("ext") == "json3" and f.get("url")), None)
+        if track:
+            return key, track
+    return None
+
+
 def youtube_words(url: str):
     """YouTube's own transcript of a video, word by word: ([{'w', 's', 'e'}, ...], language), or None if the video
     has none. Only the transcript in the language that was spoken is used, never a translation."""
@@ -171,17 +190,10 @@ def youtube_words(url: str):
     def work(x):
         with _ydl(x) as ydl:
             i = ydl.extract_info(url, download=False)
-            auto = i.get("automatic_captions") or {}
-            # the track in the language that was spoken: never YouTube's translation of it into English
-            lang = str(i.get("language") or "").strip().lower()
-            base = lang.split("-")[0] if lang else ""
-            candidates = [f"{lang}-orig", lang, f"{base}-orig", base]
-            key = next((c for c in candidates if c and c in auto), None)
-            if not key:
-                key = next((k for k in auto if k.endswith("-orig")), None)
-            track = next((f for f in auto.get(key) or [] if f.get("ext") == "json3" and f.get("url")), None) if key else None
-            if not track:
+            got = _spoken_caption(i)
+            if not got:
                 return None
+            key, track = got
             return ydl.urlopen(track["url"]).read(40_000_000), key
     got = _yt(url, work)
     if not got:

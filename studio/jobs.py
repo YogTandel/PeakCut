@@ -108,13 +108,13 @@ _by_user: dict = {}                       # user -> {job id: job}: listing one p
 _lock = threading.RLock()
 on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first finishes
 
-DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
+DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "min_score": 55, "style": "bounce", "layout": "blur", "quality": 720,
             "range_start": None, "range_end": None, "captions": True, "hook_text": "", "description_text": "",
             "lang": "en",        # lang: the language spoken
             "template": "", "cap_lang": ""}   # cap_lang: the captions' language ("" is the language spoken)
 
 
-LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 2160)}
+LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 2160), "min_score": (0, 100)}
 
 
 def clean_options(options) -> dict:
@@ -158,7 +158,7 @@ def job_dir(jid) -> Path:
     return Path(_jobs[jid]["dir"])
 
 
-HIDDEN = ("dir", "user", "source_path", "recover", "live_state")
+HIDDEN = ("dir", "user", "source_path", "recover", "live_state", "pool")
 
 
 def public(job) -> dict:
@@ -1269,7 +1269,39 @@ def _fetch_piece_once(job, clip, full_audio):
 
 
 BLOCK = 10 * 60         # long videos are transcribed and clipped one block at a time
+LOOKAHEAD = 60          # seconds of the next block the AI sees, so a moment cut by the block edge is kept whole
+RANK_UNTIL = 60 * 60    # up to this long, all moments are found first and the best ones are made at the end
 PROGRESSIVE_FROM = 20 * 60
+
+
+def _clash(c: dict, others) -> bool:
+    """Would making both clips show the same moment twice? A few shared seconds are enough when one is small: the
+    same stretch picked from the next block starts a little later, and is not a second moment."""
+    s, e = c["start"], c["end"]
+    for k in others:
+        overlap = min(e, k["end"]) - max(s, k["start"])
+        if overlap > max(2.0, 0.2 * min(e - s, k["end"] - k["start"])):
+            return True
+    return False
+
+
+def _best(pool: list, limit: int, taken=()) -> list:
+    """The best clips in the pool: highest score first, without a moment that overlaps one already taken, and
+    without the same hook twice. `taken` are the clips already made (or chosen) elsewhere."""
+    hooks = {(c.get("hook") or "").strip().lower() for c in taken if c.get("hook")}
+    chosen = []
+    for c in sorted(pool, key=lambda x: -int(x.get("score") or 0)):
+        h = (c.get("hook") or "").strip().lower()
+        if h and h in hooks:
+            continue
+        if _clash(c, list(taken) + chosen):
+            continue
+        chosen.append(c)
+        if h:
+            hooks.add(h)
+        if len(taken) + len(chosen) >= limit:
+            break
+    return chosen
 
 
 def _covers(words: list, start: float, end: float) -> bool:
@@ -1503,41 +1535,121 @@ def _run_job(job):
     # The ad breaks and static screens of the whole video, found once. It reads the video end to end,
     # so it is done here rather than for each clip, and only when asked for.
     statics = quality.static_ranges(job.get("source_path") or "") if config.SKIP_STATIC else []
+    # A short video gets all its candidates first and the best ones are made at the end; a long one makes them as it
+    # goes, so the first clips are ready early. Either way a clip may run up to a minute past its block into the next
+    # one, so a moment cut by the block edge is not lost.
+    rank_first = forcing or span <= RANK_UNTIL
+    floor = 0 if forcing else int(o.get("min_score") or 0)
+    cap = int(o["max_clips"])
+    saved_pool = job.pop("pool", None) or []
+    pool = [c for c in saved_pool if isinstance(c, dict)] if (resuming and rank_first) else []
+    cache = {}          # block index -> its words; the block after the current one is needed for the lookahead
+
+    def block_words(i):
+        """The words of block i, transcribed once (the next block is transcribed while this one is read)."""
+        if i not in cache:
+            hear(i)
+            cache[i] = heard.pop(i).result()
+        return cache[i]
+
+    def keep(found, shift, before):
+        """The AI's picks on the video's clock, without ads, weak scores, repeats of a clip already found, or moments
+        that start after this block (the next block sees those in full)."""
+        for c in found:
+            c = dict(c)
+            c["start"], c["end"] = round(c["start"] + shift, 2), round(c["end"] + shift, 2)
+            if before is not None and c["start"] >= before:
+                continue
+            if statics:
+                inside = quality.static_overlap(c["start"], c["end"], statics)
+                if inside > 0.5 * max(1.0, c["end"] - c["start"]):
+                    notes.append(f"A clip from {round(c['start'])}s was left out: it sat in an ad break or a static screen.")
+                    continue
+            if _clash(c, job["clips"] + pool):
+                continue
+            if c.get("score", 0) < floor:
+                continue
+            pool.append(c)
+
+    def materialize(c):
+        nonlocal face
+        c.update(id=f"clip{len(job['clips']) + 1:02d}", style=o["style"], layout=o["layout"],
+                 captions=o.get("captions", True), status="queued", version=0)
+        if o.get("look"):
+            c.update(look=o["look"], template=o.get("template", ""))
+        if o.get("hook_text"):        # the person's own big text, on every clip, in place of the AI's
+            c["hook"] = o["hook_text"]
+        if o.get("description_text"):  # ...and their own description, exactly as written
+            c["description"], c["fixed_description"] = o["description_text"], True
+        else:                          # no description of their own: 3 to 5 fitting hashtags go at the end of the AI's
+            hashtags.apply(c, words, job["title"], job["uploader"], game)
+        # Only the gameplay layout uses a webcam, so it is only looked for then, and only once: a
+        # stream with no webcam is not looked for again on every clip of it.
+        if o["layout"] == "gameplay" and face is False:
+            face = _facecam(job)
+        if face:
+            c["facecam"] = face
+        job["clips"].append(c)
+        futures.append((renders.submit(ctx.bind(make), c, list(words)), c))
+
+    def choose(limit):
+        """The best clips waiting in the pool, best score first, without overlapping moments or the same hook twice."""
+        chosen = _best(pool, limit, job["clips"])
+        for c in sorted(chosen, key=lambda x: x["start"]):      # ids follow the video's order
+            materialize(c)
+        for c in chosen:
+            pool.remove(c)
+        return chosen
+
     for bi, (a, b) in enumerate(blocks):
         if bi < done_blocks:
             continue                      # transcribed and checked by the AI before the restart
         shift = a / 16000
+        secs = (b - a) / 16000
+        nxt = blocks[bi + 1] if bi + 1 < len(blocks) else None
         where = f" (minute {round((a - lo) / 16000 / 60)} of {round(span / 60)})" if len(blocks) > 1 else ""
-        if forcing:
-            _set(job, stage="Looking closely for the best moments" + where)
-            bw = [dict(w, s=round(w["s"] - shift, 2), e=round(w["e"] - shift, 2)) for w in words if a / 16000 <= w["s"] < b / 16000]
-        elif yt:
-            _set(job, stage="Reading the transcript" + where)
-            bw = [dict(w, s=round(w["s"] - shift, 2), e=round(w["e"] - shift, 2)) for w in yt[0] if a / 16000 <= w["s"] < b / 16000]
+        if forcing or yt:
+            source = words if forcing else yt[0]
+            _set(job, stage=("Looking closely for the best moments" if forcing else "Reading the transcript") + where)
+            bw = [dict(w, s=round(w["s"] - shift, 2), e=round(w["e"] - shift, 2)) for w in source if a / 16000 <= w["s"] < b / 16000]
+            # the minute after this block: a moment that runs past the edge is seen whole, not cut
+            tail = [dict(w, s=round(w["s"] - shift, 2), e=round(w["e"] - shift, 2))
+                    for w in source if b / 16000 <= w["s"] < b / 16000 + LOOKAHEAD]
         else:
             _set(job, stage="Writing the transcript" + where)
             now_on[0] = bi
             hear(bi)
-            hear(bi + 1)
-            bw = heard.pop(bi).result()
+            if nxt:
+                hear(bi + 1)              # written while this block's moments are being picked
+            bw = block_words(bi)
+            if nxt:
+                add = (nxt[0] - a) / 16000
+                tail = [dict(w, s=round(w["s"] + add, 2), e=round(w["e"] + add, 2))
+                        for w in block_words(bi + 1) if w["s"] < LOOKAHEAD]
+            else:
+                tail = []
         _set(job, progress=max(job["progress"], 0.14 + 0.78 * (b - lo) / max(1, hi - lo)))
         if not forcing:
             words += [dict(w, s=round(w["s"] + shift, 2), e=round(w["e"] + shift, 2)) for w in bw]
             (d / "words.json").write_text(json.dumps(words), encoding="utf-8")
         _set(job, stage=("Looking closely for the best moments" if forcing else "Finding the best moments") + where, word_count=len(words))
-        left = int(o["max_clips"]) - len(job["clips"])
-        if left <= 0 or len(bw) < 8:
+        slots = cap - len(job["clips"])
+        if len(bw) < 8 or (not rank_first and slots <= 0):
+            if rank_first:
+                job["pool"] = pool
             job["done_blocks"] = bi + 1
             save(job)
             continue
-        quota = max(1, math.ceil(left / (len(blocks) - bi)))
+        ask_n = min(6, max(2, cap)) if rank_first else max(1, math.ceil(slots / (len(blocks) - bi)))
+        dur = max([secs] + [t["e"] for t in tail])
         s0 = int((a - lo) / 16000)
         try:
-            found, ai = brain.find_clips(bw, db[s0: s0 + int((b - a) / 16000) + 1], (b - a) / 16000, job["title"],
-                                         job["uploader"], quota, int(o["min_len"]), int(o["max_len"]), notes.append,
-                                         game=game, force=bool(o.get("force")), focus=o.get("focus", ""))
+            found, ai = brain.find_clips(bw + tail, db[s0: s0 + int(math.ceil(dur)) + 1], dur, job["title"],
+                                         job["uploader"], ask_n, int(o["min_len"]), int(o["max_len"]), notes.append,
+                                         game=game, force=bool(o.get("force")), focus=o.get("focus", ""),
+                                         min_score=floor)
         except brain.NoAI as e:
-            if not job["clips"]:
+            if not job["clips"] and not pool:
                 raise RuntimeError(f"No clips were made. {e}") from e
             notes.append("Part of the video was skipped because the AI stopped answering.")
             found, ai = [], {}
@@ -1545,41 +1657,18 @@ def _run_job(job):
         model = ai.get("model") or model
         if ai.get("note"):
             notes.append(ai["note"])
-        if found and statics:
-            # A commercial or a "be right back" slate is not a clip. Any clip that sits mostly inside one
-            # is dropped.
-            keep = []
-            for c in found:
-                a_s, b_s = c["start"] + shift, c["end"] + shift
-                inside = quality.static_overlap(a_s, b_s, statics)
-                if inside > 0.5 * max(1.0, b_s - a_s):
-                    notes.append(f"A clip from {round(a_s)}s was left out: it sat in an ad break or a static screen.")
-                else:
-                    keep.append(c)
-            found = keep
-        for c in found:
-            c.update(id=f"clip{len(job['clips']) + 1:02d}", start=round(c["start"] + shift, 2),
-                     end=round(c["end"] + shift, 2), style=o["style"], layout=o["layout"],
-                     captions=o.get("captions", True), status="queued", version=0)
-            if o.get("look"):
-                c.update(look=o["look"], template=o.get("template", ""))
-            if o.get("hook_text"):        # the person's own big text, on every clip, in place of the AI's
-                c["hook"] = o["hook_text"]
-            if o.get("description_text"):  # ...and their own description, exactly as written
-                c["description"], c["fixed_description"] = o["description_text"], True
-            else:                          # no description of their own: 3 to 5 fitting hashtags go at the end of the AI's
-                hashtags.apply(c, words, job["title"], job["uploader"], game)
-            # Only the gameplay layout uses a webcam, so it is only looked for then, and only once: a
-            # stream with no webcam is not looked for again on every clip of it.
-            if o["layout"] == "gameplay" and face is False:
-                face = _facecam(job)
-            if face:
-                c["facecam"] = face
-            job["clips"].append(c)
-            futures.append((renders.submit(ctx.bind(make), c, list(words)), c))
+        keep(found, shift, before=b / 16000)
+        if not rank_first:
+            choose(cap)                    # made now, best score first, so the video shows clips early
+            pool = []                      # only duplicates can be left; the video's own clips are checked now
         job["ai"] = {"model": model, "tokens": tokens, "note": "", "log": notes[-5:]}
+        if rank_first:
+            job["pool"] = pool             # a restart carries on with what was already found
         job["done_blocks"] = bi + 1       # a restart from here on carries on with the next part
         save(job)
+    if rank_first:
+        choose(cap)                        # the best clips of the whole video, not the first ones found
+    job.pop("pool", None)
     if futures:
         _set(job, stage="Finishing the clips", progress=max(job["progress"], 0.92))
     _wait_for_clips(job, futures, began, renders._max_workers)

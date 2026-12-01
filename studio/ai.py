@@ -458,17 +458,19 @@ def _parse(text):
 
 # ---------------------------------------------------------------- one call
 def call(model: str, prompt: str, schema: dict, timeout: float | None = None, temperature: float = 0.4,
-         images=None, thinking: str = ""):
+         images=None, thinking: str = "", system: str = ""):
     """Ask one model. Returns (the parsed JSON answer, tokens sent, tokens written back).
 
     `timeout` is how long one answer may take. A live stream passes a short one, because a slow
     answer must not stop the recording. `images`: pictures shown with the question, as (bytes, type) pairs,
     for the models that can look at them. `thinking` is only understood by Gemini (a number is a thinking
-    budget, a word a thinking level) and is left out for every other service."""
+    budget, a word a thinking level) and is left out for every other service. `system` is the stable part of the
+    question (the rules), sent where each service keeps a system prompt, so it can be cached between calls."""
     how = PROVIDERS[provider()][2]
     if how == "gemini":
-        return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking)
-    return {"openai": _openai, "anthropic": _anthropic}[how](model, prompt, schema, timeout, temperature, images=images)
+        return _gemini(model, prompt, schema, timeout, temperature, images=images, thinking=thinking, system=system)
+    return {"openai": _openai, "anthropic": _anthropic}[how](model, prompt, schema, timeout, temperature, images=images,
+                                                             system=system)
 
 
 # ---------------------------------------------------------------- Gemini only: hearing sound
@@ -610,7 +612,7 @@ def _media_parts(images=None, audio=None) -> list:
     return parts
 
 
-def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, audio=None, thinking=""):
+def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, audio=None, thinking="", system=""):
     url = f"{base_url()}/{_gem(model)}:generateContent"
     headers = {"x-goog-api-key": key()}
     media = _media_parts(images, audio)
@@ -618,13 +620,21 @@ def _gemini(model, prompt, schema, timeout=None, temperature=0.4, images=None, a
     if thinking:                   # a number is a thinking budget (older models), a word a thinking level (newer ones)
         gen["thinkingConfig"] = {"thinkingBudget": int(thinking)} if str(thinking).isdigit() else {"thinkingLevel": str(thinking)}
     body = {"contents": [{"role": "user", "parts": media + [{"text": prompt}]}], "generationConfig": gen}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
     r = httpx.post(url, json=body, headers=headers, timeout=timeout or 120)
     used_plain = False
     if r.status_code in (400, 422) and "api key" not in r.text.lower() and "api_key" not in r.text.lower():
         # Models like Gemma in the Gemini list support generateContent without responseSchema.
         plain = {"contents": [{"role": "user", "parts": media + [{"text": _wrapped(prompt, schema)}]}]}
+        if system:
+            plain["systemInstruction"] = {"parts": [{"text": system}]}
         r = httpx.post(url, json=plain, headers=headers, timeout=timeout or 120)
         used_plain = True
+        if r.status_code in (400, 422) and system:
+            # ...and some have no system instruction either: the rules go in front of the question instead.
+            mixed = {"contents": [{"role": "user", "parts": media + [{"text": system + "\n\n" + _wrapped(prompt, schema)}]}]}
+            r = httpx.post(url, json=mixed, headers=headers, timeout=timeout or 120)
     if r.status_code != 200:
         _fail(r, model)
     data = r.json()
@@ -690,13 +700,14 @@ def _from_events(text: str) -> dict:
     return {"choices": [{"message": message}], "usage": usage}
 
 
-def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
+def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None, system=""):
     headers = {"Authorization": f"Bearer {key()}"} if key() else {}
     content = _wrapped(prompt, schema)
     if images:
         content = [{"type": "text", "text": content}] + [
             {"type": "image_url", "image_url": {"url": f"data:{typ};base64," + base64.b64encode(raw).decode()}} for raw, typ in images]
-    body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": False}
+    messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": content}]
+    body = {"model": model, "messages": messages, "stream": False}
     # Most services accept these two extras; a few models refuse one of them, so they are dropped on a refusal.
     extras = [{"temperature": temperature, "response_format": {"type": "json_object"}}, {"response_format": {"type": "json_object"}}, {}]
     r = None
@@ -711,10 +722,12 @@ def _openai(model, prompt, schema, timeout=None, temperature=0.4, images=None):
     return _parse(data["choices"][0]["message"].get("content")), int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 
-def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None):
+def _anthropic(model, prompt, schema, timeout=None, temperature=0.4, images=None, system=""):
     content = [{"type": "image", "source": {"type": "base64", "media_type": typ, "data": base64.b64encode(raw).decode()}}
                for raw, typ in (images or [])] + [{"type": "text", "text": _wrapped(prompt, schema)}]
     body = {"model": model, "max_tokens": 8192, "messages": [{"role": "user", "content": content}]}
+    if system:      # Anthropic caches only what it is told to: the rules are the same for every window of a video
+        body["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
     # Some models refuse temperature ("deprecated for this model"), so it is dropped on a refusal and asked again,
     # exactly as _openai does.
     r = None

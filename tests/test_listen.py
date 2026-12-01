@@ -73,13 +73,13 @@ check("the picking rules say the same, and a forced pick must still be a real mo
 lines = [{"s": x, "text": "x"} for x in (0.0, 10.0, 25.0, 31.0, 50.0)]
 wds = [{"w": "w", "s": x, "e": x + 0.4} for x in range(0, 90)]
 check("a picked moment that runs too long keeps its end and loses setup",
-      (lambda g: (g[0], 79.0 <= g[1] <= 81.0))(brain._snap({"start": 0.0, "end": 80.0}, lines, wds, 15, 60, 100)), (24.85, True))
+      (lambda g: (g[0], 79.0 <= g[1] <= 81.0))(brain._snap({"start": 0.0, "end": 80.0}, lines, wds, 15, 60, 100)), (19.85, True))
 
 # ---- sound is sent to the models that hear (Gemini only); the tokens are noted as AI use, never charged
 import importlib   # noqa: E402
 importlib.reload(brain)
 sent, noted = [], []
-ai.call = lambda model, prompt, schema, timeout=None, temperature=0.4, images=None, thinking="": (sent.append((model, None, thinking)) or ({"ok": 1}, 100, 20))
+ai.call = lambda model, prompt, schema, timeout=None, temperature=0.4, images=None, thinking="", system="": (sent.append((model, None, thinking)) or ({"ok": 1}, 100, 20))
 ai.hear = lambda model, prompt, audio, schema, timeout=None, temperature=0.4: (sent.append((model, audio, "")) or ({"ok": 1}, 1100, 100))
 usage.record = lambda i, o, purpose: noted.append((i, o, purpose))
 brain.ask_ai("hear this", brain.LISTEN_SCHEMA, purpose="Clip: listening for captions", audio=(b"ogg", "audio/ogg"))

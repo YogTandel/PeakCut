@@ -23,14 +23,16 @@ def check(n, got, want=True):
 WORDS = [{"w": f"word{i}", "s": float(i), "e": float(i) + 0.8} for i in range(60)]
 
 # ---- the AI is told to return moments
-prompts = []
-brain.ask_ai = lambda prompt, schema=None, purpose="", **k: (prompts.append(prompt) or [], "test-model", 10)
+prompts, briefs = [], []
+brain.ask_ai = lambda prompt, schema=None, purpose="", **k: (
+    prompts.append(prompt) or briefs.append(k.get("system", "")) or [], "test-model", 10)
 db_ = np.zeros(60); db_[30] = 30.0
 none, _ = brain.find_clips(WORDS, db_, 60.0, "Title", "Someone", 2, 15, 30)
 check("normally, nothing worth clipping means no clips", none, [])
 check("...and the AI may say so", "Return [] if nothing is worth clipping" in prompts[-1])
 forced, _ = brain.find_clips(WORDS, db_, 60.0, "Title", "Someone", 2, 15, 30, force=True)
-check("Clip anyway tells the AI it must return moments", "Do NOT return []" in prompts[-1] and "Never return []" in prompts[-1])
+check("Clip anyway tells the AI it must return moments",
+      "Do NOT return []" in briefs[-1] and "Never return []" in prompts[-1])
 check("if the AI still returns none, nothing is picked from the sound", forced, [])
 
 # ---- a person and a finished video with nothing clipped

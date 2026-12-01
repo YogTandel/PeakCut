@@ -95,6 +95,7 @@ def main() -> int:
                 ("live always gives a clip, hand clips always titled", ["tests/test_live_floor.py"]),
                 ("live now: find a streamer, clip 24/7", ["tests/test_discover.py"]),
                 ("clip anyway when nothing was found", ["tests/test_clip_anyway.py"]),
+                ("clip picking: score floor, block edges, the best of the video", ["tests/test_clipping.py"]),
                 ("yt-dlp errors in plain words", ["tests/test_friendly_errors.py"]),
                 ("live clips keep their footage while waiting", ["tests/test_live_buffer.py"]),
                 ("the recorder service runs ffmpeg apart from the app", ["tests/test_recorder.py"]),
