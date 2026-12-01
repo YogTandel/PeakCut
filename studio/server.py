@@ -38,7 +38,16 @@ def _quiet(fn):
         print(f"  {e}", flush=True)
 
 
-app = FastAPI(title="PeakCut", docs_url=None, redoc_url=None, openapi_url=None)
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """Startup, in one place: more request threads first, then the services and the first-run downloads."""
+    import anyio.to_thread
+    anyio.to_thread.current_default_thread_limiter().total_tokens = int(config.env("PEAKCUT_REQUEST_THREADS", "64"))
+    await run_in_threadpool(_startup)
+    yield
+
+
+app = FastAPI(title="PeakCut", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
 WEB = config.ROOT / "web"
 OPEN = ("/api/auth/", "/pub/", "/api/public", "/auth/google/", "/auth/verify", "/brand/", "/assets/", "/webhooks/meta/", "/healthz", "/favicon.ico", "/robots.txt", "/sitemap.xml")
 PAGES = {"/": "landing.html", "/login": "auth.html", "/signup": "auth.html", "/reset": "reset.html",
@@ -52,12 +61,6 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
 
 
 BOOT = f"{int(time.time()) % 100000:x}"     # part of every sync token, so pages reload their data after a restart
-
-
-@app.on_event("startup")
-async def _more_threads():
-    import anyio.to_thread
-    anyio.to_thread.current_default_thread_limiter().total_tokens = int(config.env("PEAKCUT_REQUEST_THREADS", "64"))
 
 
 def _tell_release():
@@ -84,7 +87,6 @@ def whats_new_page():
     return RedirectResponse("/app/updates", 303)
 
 
-@app.on_event("startup")
 def _startup():
     db.init()
     if config.RELEASE_NOTICE:
